@@ -1,0 +1,49 @@
+@startuml
+top to bottom direction
+skinparam packageStyle rectangle
+skinparam shadowing false
+skinparam nodesep 25
+skinparam ranksep 45
+
+actor "Developer" as Dev
+actor "Git Repository" as Git <<system>>
+actor "LLM Provider" as LLM <<system>>
+
+rectangle "ArtifactSync - Cross-Commit Analysis Memory" {
+  usecase "Analyze New Commit" as Analyze
+  usecase "Prepare Context" as Context
+  usecase "Retrieve Stored\nRelationships" as Retrieve
+  usecase "Validate Relationships" as Validate
+  usecase "Deterministic\nValidation" as Det
+  usecase "LLM-Based\nValidation" as Sem
+  usecase "Perform Impact Analysis" as Impact
+  usecase "Update Analysis Memory" as Update
+  usecase "Generate Impact Report" as Report
+  usecase "Store New\nRelationships" as Store
+  usecase "Remove Invalid\nRelationships" as Remove
+}
+
+Dev -- Analyze
+Context -- Git
+
+Analyze ..> Context : <<include>>
+Analyze ..> Retrieve : <<include>>
+Analyze ..> Impact : <<include>>
+Analyze ..> Update : <<include>>
+Analyze ..> Report : <<include>>
+Validate ..> Analyze : <<extend>>\n[stored relationships exist]
+
+Validate <|-- Det
+Validate <|-- Sem
+Sem -- LLM
+Impact -- LLM
+
+Store ..> Update : <<extend>>\n[new relationship]
+Remove ..> Update : <<extend>>\n[explicit evidence]
+
+Context -[hidden]down- Retrieve
+Retrieve -[hidden]down- Validate
+Det -[hidden]down- Impact
+Impact -[hidden]down- Update
+Store -[hidden]down- Report
+@enduml

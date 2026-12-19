@@ -1,0 +1,135 @@
+@startuml
+skinparam classAttributeIconSize 0
+
+' ===== Data Model =====
+class FileRelationship {
++ source_file: str
++ impacted_file: str
++ evidence_type: str
++ evidence: str
+}
+
+class ValidationResult {
++ relationship: FileRelationship
++ status: str
++ reason: str
+}
+
+' ===== Memory Management =====
+class AnalysisMemory {
+- memory_store: MemoryStore
+- memory_validator: MemoryValidator
++ retrieve_relationships(source_files: List[str]): List[FileRelationship]
++ store_relationships(relationships: List[FileRelationship]): void
++ apply_validation_results(results: ValidationResult): void
+}
+
+class MemoryStore {
+- file_path: str
++ load(): List[FileRelationship]
++ save(relationships: List[FileRelationship]): void
++ load_and_remove(source_files: List[str]): List[FileRelationship]
+}
+
+' ===== Validation =====
+class MemoryValidator {
++ validate_relationships(relationships: List[FileRelationship]): ValidationResult
++ read_file_content(file_path: str): str
++ extract_file_overview(file_path: str): str
++ resolve_file_path(file_path: str): str
++ validate_structural_relationship(relationship: FileRelationship): ValidationResult
++ validate_semantic_relationship(relationship: FileRelationship): ValidationResult
+}
+
+note right of MemoryValidator
+Uses existing ROOT_PATH
+to access current repository files.
+end note
+
+note right of MemoryValidator
+extract_file_overview():
+
+Extracts a summarized overview
+of a file's content to provide
+context for semantic relationship
+validation.
+end note
+
+' ===== Existing Components =====
+class "prepare_context" as PrepareContext {
++ prepare(): dict
+}
+
+class "run_analysis" as RunAnalysis
+
+class AsyncUnifiedChatManager {
+- relationship_extraction_chat: Optional[ChatSession]
++ get_relationship_extraction_chat(): ChatSession
+}
+
+' ===== Context Integration =====
+class ContextIntegration {
+- _format_memory_context(): str
++ integrate(): Dict[str, Any]
+}
+
+' ===== Main Module =====
+class "Main Module" as MainModule <<module>> {
+- _get_memory_source_files(diffs)
+- _prepare_integrated_context(config, context_bundle)
++ run_analysis()
++ run_fix()
+}
+
+' ===== Relationships =====
+AnalysisMemory "1" *-- "1" MemoryStore
+AnalysisMemory "1" *-- "1" MemoryValidator
+
+MemoryStore "1" ..> "0.." FileRelationship : loads / saves
+AnalysisMemory "1" ..> "0.." FileRelationship : manages
+
+MemoryValidator "1" ..> "0..*" ValidationResult : returns
+ValidationResult "1" --> "1" FileRelationship : describes
+
+RunAnalysis ..> PrepareContext
+RunAnalysis ..> AnalysisMemory
+RunAnalysis ..> ContextIntegration
+RunAnalysis ..> AsyncUnifiedChatManager
+
+' ===== Workflow =====
+note bottom of RunAnalysis
+Workflow:
+1. Get commit diffs
+2. Extract changed source files
+3. Pass source files to AnalysisMemory
+4. Validate historical relationships
+5. Update memory with validation results
+6. Return valid relationships
+7. Merge relationships into context
+8. Pass context to Chat Manager
+end note
+
+' ===== Main Module Workflow =====
+note right of MainModule
+Main Module Responsibilities:
+
+1. _get_memory_source_files():
+   Extracts active and obsolete source files
+   from commit diffs.
+
+2. _prepare_integrated_context():
+   Creates AnalysisMemory.
+   Retrieves historical relationships.
+   Passes relationships to ContextIntegration.
+   Returns integrated context and memory objects.
+
+3. run_analysis():
+   Prepares context.
+   Runs impact analysis and refinement.
+   Extracts file relationships.
+   Stores newly extracted relationships.
+
+4. run_fix():
+   Executes the code-fix workflow.
+end note
+@enduml

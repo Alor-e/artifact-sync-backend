@@ -1,0 +1,16 @@
+@startuml
+left to right direction
+skinparam shadowing false
+skinparam roundCorner 25
+
+rectangle "Developer" as Dev
+rectangle "0\n----\nArtifactSync System" as S
+rectangle "Git Repository" as Git
+rectangle "LLM Provider" as LLM
+
+Dev --> S : Analysis request
+S --> Dev : Impact report
+Git --> S : Repository data
+S --> LLM : Prompts
+LLM --> S : LLM results
+@enduml

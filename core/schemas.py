@@ -2,6 +2,7 @@ from typing import List, Literal, Optional, Any, Dict
 from pydantic import BaseModel, Field
 from dataclasses import dataclass
 
+
 class UnsureEntry(BaseModel):
     path: str = Field(description="File or folder path relative to repository root")
     is_dir: bool = Field(description="True if this entry represents a directory, False for files")
@@ -10,9 +11,11 @@ class UnsureEntry(BaseModel):
         description="Type of additional information needed to make a confident decision about impact"
     )
 
+
 class AnalysisResult(BaseModel):
     sure: List[str] = Field(description="List of file/folder paths that are definitely impacted by the changes")
     unsure: List[UnsureEntry] = Field(description="List of entries where impact is uncertain and requires further analysis")
+
 
 class RefinementDecision(BaseModel):
     path: str = Field(description="File or folder path being evaluated relative to repository root")
@@ -20,22 +23,27 @@ class RefinementDecision(BaseModel):
     confidence: Literal['high', 'medium', 'low'] = Field(description="Confidence level in the decision")
     reasoning: str = Field(description="Clear explanation of the decision and supporting evidence")
 
+
 class RefineStats(BaseModel):
     path: str = Field(description="File or folder path that was refined relative to repository root")
     decision: str = Field(description="Final decision made during refinement ('related' or 'not_related')")
     confidence: str = Field(description="Confidence level of the refinement decision")
     reasoning: str = Field(description="Explanation of why this decision was made")
 
+
 class ImpactAnalysis(BaseModel):
     impact: Literal['direct', 'inderect'] = Field(description="Whether the file was directly or indirectly impacted by the commit")
     impact_description: str = Field(description="Detailed explanation of how the file is impacted")
+
 
 class UpdateAssessment(BaseModel):
     needs_update: bool = Field(description="Whether the file needs to be updated")
     update_rationale: str = Field(description="Explanation of why updates are or aren't needed")
 
+
 class FixRecommendation(BaseModel):
     recommended_actions: List[str] = Field(description="List of specific actions to take")
+
 
 class DetailedImpactReport(BaseModel):
     path: str = Field(description="Path to the file being analyzed relative to repository root")
@@ -44,6 +52,20 @@ class DetailedImpactReport(BaseModel):
     analysis: ImpactAnalysis = Field(description="Analysis of how the file is impacted")
     diagnosis: UpdateAssessment = Field(description="Assessment of whether updates are needed")
     recommendations: FixRecommendation = Field(description="Specific recommendations for fixes")
+
+
+class ExtractedRelationship(BaseModel):
+    source_file: str = Field(description="Path of the source file relative to repository root")
+    impacted_file: str = Field(description="Path of the impacted file relative to repository root")
+    evidence_type: str = Field(description="Type of evidence supporting the relationship, such as import, symbol, schema, or semantic")
+    evidence: str = Field(description="Specific evidence explaining why the source file impacts the impacted file")
+
+
+class RelationshipExtractionResult(BaseModel):
+    relationships: List[ExtractedRelationship] = Field(
+        description="List of source-to-impacted file relationships extracted from the completed impact analysis"
+    )
+
 
 @dataclass
 class ChatConfig:
@@ -55,12 +77,14 @@ class ChatConfig:
     max_tokens: Optional[int] = None
     timeout: Optional[int] = None
 
+
 @dataclass
 class ChatMessage:
     """Vendor-agnostic message representation"""
     content: str
     role: str = "user"
     metadata: Optional[Dict[str, Any]] = None
+
 
 @dataclass
 class ChatResponse:

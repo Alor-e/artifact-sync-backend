@@ -2,25 +2,44 @@ import os, json, asyncio, argparse, time, sys, traceback, builtins
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List, Any
+
 import tiktoken
 from dotenv import load_dotenv
-from core.schemas import AnalysisResult, UnsureEntry, DetailedImpactReport
+
+from core.schemas import (
+    AnalysisResult,
+    UnsureEntry,
+    DetailedImpactReport
+)
 from core.config import AgentConfig
+
 from context.tree_getter import build_tree
 from context.diff_getter import get_diffs, create_diff_context
 from context.readme_getter import get_readme_content
+from context.context_integration import ContextIntegration
+
+from memory.analysis_memory import AnalysisMemory
+from memory.file_relationship import FileRelationship
+
 from llm.manager import AsyncUnifiedChatManager, UnifiedChatManager
 from llm.providers.base import ProviderFactory
+
 from analysis.subfolder import analyze_subfolder_async
 from analysis.refinement import process_refinement_batch
 from analysis.reporting import report_detailed_async
 from analysis.fixes import CodeFixGenerator
-from utils.helpers import safe_join_path, is_folder_at_max_depth, normalize_path, resolve_repo_path
+
+from utils.helpers import (
+    safe_join_path,
+    is_folder_at_max_depth,
+    normalize_path,
+    resolve_repo_path
+)
 from utils.git_ignore_handler import create_git_ignore_processor
 
 
 class _PrintRedirector:
-    """Context manager to temporarily redirect `print` output."""
+    """Context manager to temporarily redirect print output."""
 
     def __init__(self, stream):
         self.stream = stream
@@ -39,10 +58,19 @@ class _PrintRedirector:
 
 
 def _initialize_token_bucket() -> Dict[str, int]:
-    return {'prompt': 0, 'completion': 0, 'input': 0, 'output': 0, 'total': 0}
+    return {
+        'prompt': 0,
+        'completion': 0,
+        'input': 0,
+        'output': 0,
+        'total': 0
+    }
 
 
-def _accumulate_tokens(usage: Optional[dict], bucket: Dict[str, int]):
+def _accumulate_tokens(
+    usage: Optional[dict],
+    bucket: Dict[str, int]
+):
     if not usage:
         return
 
@@ -59,18 +87,23 @@ def _accumulate_tokens(usage: Optional[dict], bucket: Dict[str, int]):
 
     for key, dest in token_map.items():
         value = usage.get(key)
+
         if value is not None:
             bucket[dest] += int(value)
 
 
 def _prepare_context(config: AgentConfig):
-    git_ignore_processor = create_git_ignore_processor(config.root_path)
+    git_ignore_processor = create_git_ignore_processor(
+        config.root_path
+    )
+
     tree_struct = build_tree(
         config.root_path,
         config.max_depth,
         exclude_dirs=None,
         git_ignore_processor=git_ignore_processor
     )
+
     diffs = get_diffs(config.root_path)
     tree_json = json.dumps(tree_struct, indent=2)
     readme_content = get_readme_content(config.root_path)
@@ -83,6 +116,104 @@ def _prepare_context(config: AgentConfig):
         'readme_content': readme_content,
         'diffs_context': diffs_context
     }
+
+
+def _get_memory_source_files(diffs: Dict[str, Any]):
+    """
+    Extract changed source files from structured diffs.
+
+    Returns:
+        active_sources:
+            Current paths of modified, added and renamed files.
+
+        obsolete_sources:
+            Deleted paths and old paths of renamed files.
+            Rename and delete operations are not implemented yet.
+    """
+
+    active_sources = set()
+    obsolete_sources = set()
+
+    structured_diffs = diffs.get('structured_diffs', [])
+
+    for diff in structured_diffs:
+        if not isinstance(diff, dict):
+            continue
+
+        change_type = str(
+            diff.get('change_type', diff.get('status', ''))
+        ).lower()
+
+        path = diff.get('path')
+        old_path = diff.get('old_path')
+        new_path = diff.get('new_path')
+
+        if change_type in {'modified', 'modification', 'm'}:
+            source_path = new_path or path or old_path
+
+            if source_path:
+                active_sources.add(normalize_path(source_path))
+
+        elif change_type in {'added', 'add', 'a'}:
+            source_path = new_path or path
+
+            if source_path:
+                active_sources.add(normalize_path(source_path))
+
+        elif change_type in {'deleted', 'removed', 'delete', 'd'}:
+            source_path = old_path or path
+
+            if source_path:
+                obsolete_sources.add(normalize_path(source_path))
+
+        elif change_type in {'renamed', 'rename', 'r'}:
+            previous_path = old_path or path
+            current_path = new_path or path
+
+            if previous_path:
+                obsolete_sources.add(normalize_path(previous_path))
+
+            if current_path:
+                active_sources.add(normalize_path(current_path))
+
+    return sorted(active_sources), sorted(obsolete_sources)
+
+
+def _prepare_integrated_context(
+    config: AgentConfig,
+    context_bundle: Dict[str, Any]
+):
+    """
+    Retrieve and validate historical relationships for changed source files,
+    then integrate them into the prepared analysis context.
+    """
+
+    analysis_memory = AnalysisMemory(config.root_path)
+
+    active_sources, obsolete_sources = _get_memory_source_files(
+        context_bundle['diffs']
+    )
+
+    # TODO: Implement file rename handling through AnalysisMemory.
+    # This will update old file paths in stored relationships.
+
+    # TODO: Implement file deletion handling through AnalysisMemory.
+    # This will remove relationships associated with deleted files.
+
+    # Retrieve and validate relationships only for changed source files.
+    memory_relationships = []
+
+    if active_sources:
+        memory_relationships = analysis_memory.retrieve(
+            active_sources
+        )
+
+    integrated_context = ContextIntegration(
+        prepared_context=context_bundle,
+        memory_relationships=memory_relationships
+    ).integrate()
+
+    return integrated_context, analysis_memory, active_sources
 
 
 class EvaluationTracker:
@@ -111,10 +242,18 @@ class EvaluationTracker:
 
     def end_phase(self, phase: str):
         start = self._phase_starts.pop(phase, None)
-        if start is not None:
-            self.metrics['timing'][f'{phase}_elapsed_s'] = round(time.perf_counter() - start, 6)
 
-    def record_iteration_elapsed(self, iteration: int, elapsed: float):
+        if start is not None:
+            self.metrics['timing'][f'{phase}_elapsed_s'] = round(
+                time.perf_counter() - start,
+                6
+            )
+
+    def record_iteration_elapsed(
+        self,
+        iteration: int,
+        elapsed: float
+    ):
         self.metrics['iteration_timings'].append({
             'iteration': iteration,
             'elapsed_s': round(elapsed, 6)
@@ -128,78 +267,161 @@ class EvaluationTracker:
             'output': 0,
             'total': 0
         })
+
         self.metrics['token_details'].setdefault(stage, [])
 
     def add_tokens(self, stage: str, usage: Optional[dict]):
         if not usage:
             return
+
         self._ensure_token_stage(stage)
+
         totals = self.metrics['tokens'][stage]
         details = self.metrics['token_details'][stage]
 
-        prompt = usage.get('prompt_tokens') or usage.get('input_tokens') or usage.get('input_token_count')
-        completion = usage.get('completion_tokens') or usage.get('output_tokens') or usage.get('output_token_count')
-        total = usage.get('total_tokens') or usage.get('total_token_count')
+        prompt = (
+            usage.get('prompt_tokens')
+            or usage.get('input_tokens')
+            or usage.get('input_token_count')
+        )
+
+        completion = (
+            usage.get('completion_tokens')
+            or usage.get('output_tokens')
+            or usage.get('output_token_count')
+        )
+
+        total = (
+            usage.get('total_tokens')
+            or usage.get('total_token_count')
+        )
 
         if prompt:
             totals['prompt'] += prompt
+
         if completion:
             totals['completion'] += completion
+
         if usage.get('input_tokens'):
             totals['input'] += usage['input_tokens']
+
         if usage.get('output_tokens'):
             totals['output'] += usage['output_tokens']
+
         if total:
             totals['total'] += total
 
         details.append(usage)
 
-    def add_recommendation(self, path: str, parsed, raw_text: str):
-        record = {'path': path, 'raw': raw_text}
+    def add_recommendation(
+        self,
+        path: str,
+        parsed,
+        raw_text: str
+    ):
+        record = {
+            'path': path,
+            'raw': raw_text
+        }
+
         if parsed is not None:
             if hasattr(parsed, 'model_dump'):
                 record['parsed'] = parsed.model_dump()
             else:
                 record['parsed'] = parsed
+
         self.metrics['recommendations'].append(record)
 
-    def add_fix(self, path: str, content: str, *, mode: str = "full_file", applied_content: Optional[str] = None):
-        record = {'path': path, 'content': content, 'mode': mode}
+    def add_fix(
+        self,
+        path: str,
+        content: str,
+        *,
+        mode: str = "full_file",
+        applied_content: Optional[str] = None
+    ):
+        record = {
+            'path': path,
+            'content': content,
+            'mode': mode
+        }
+
         if applied_content is not None:
             record['applied_content'] = applied_content
+
         self.metrics['fixes'].append(record)
 
-    def set_results(self, final_sure, still_unsure, refinement_stats):
+    def set_results(
+        self,
+        final_sure,
+        still_unsure,
+        refinement_stats
+    ):
         self.metrics['final_sure'] = list(final_sure)
         self.metrics['still_unsure'] = still_unsure
         self.metrics['refinement_stats'] = refinement_stats
 
     def finalize(self):
         total_elapsed = time.perf_counter() - self._run_start
-        self.metrics['timing']['total_elapsed_s'] = round(total_elapsed, 6)
 
-        aggregate = {'prompt': 0, 'completion': 0, 'input': 0, 'output': 0, 'total': 0}
+        self.metrics['timing']['total_elapsed_s'] = round(
+            total_elapsed,
+            6
+        )
+
+        aggregate = {
+            'prompt': 0,
+            'completion': 0,
+            'input': 0,
+            'output': 0,
+            'total': 0
+        }
+
         for stage_totals in self.metrics['tokens'].values():
             for key in aggregate:
                 aggregate[key] += stage_totals.get(key, 0) or 0
 
         if aggregate['total'] == 0:
-            computed_total = aggregate['prompt'] + aggregate['completion']
+            computed_total = (
+                aggregate['prompt'] + aggregate['completion']
+            )
+
             if computed_total == 0:
-                computed_total = aggregate['input'] + aggregate['output']
+                computed_total = (
+                    aggregate['input'] + aggregate['output']
+                )
+
             aggregate['total'] = computed_total
 
         self.metrics['tokens_aggregate'] = aggregate
-        self.metrics['tokens_input_total'] = aggregate['prompt'] + aggregate['input']
+
+        self.metrics['tokens_input_total'] = (
+            aggregate['prompt'] + aggregate['input']
+        )
 
     def write_output(self):
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        path = self.output_dir / f"evaluation_run_{self.run_index + 1}.json"
+        self.output_dir.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        path = (
+            self.output_dir
+            / f"evaluation_run_{self.run_index + 1}.json"
+        )
+
         with open(path, 'w', encoding='utf-8') as handle:
-            json.dump(self.metrics, handle, indent=2)
+            json.dump(
+                self.metrics,
+                handle,
+                indent=2
+            )
 
 
-async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = None):
+async def run_analysis(
+    args,
+    evaluation_tracker: Optional[EvaluationTracker] = None
+):
     """Run the full Artifact Sync analysis workflow and return structured results."""
 
     run_started_at = datetime.utcnow()
@@ -220,31 +442,44 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
     print(f"Repository path: {config.root_path}")
     print(f"Max depth: {config.max_depth}")
 
-    # Build context once
+    # Build context once.
     if evaluation_tracker:
         evaluation_tracker.start_phase('context_build')
 
     context_bundle = _prepare_context(config)
+
     git_ignore_processor = context_bundle['git_ignore_processor']
     tree_json = context_bundle['tree_json']
     diffs = context_bundle['diffs']
     readme_content = context_bundle['readme_content']
     diffs_context = context_bundle['diffs_context']
 
+    # Retrieve historical memory and integrate it into the context.
+    (
+        integrated_context,
+        analysis_memory,
+        active_sources
+    ) = _prepare_integrated_context(
+        config,
+        context_bundle
+    )
+
     if evaluation_tracker:
         evaluation_tracker.end_phase('context_build')
 
-    # Create provider + async chat manager
+    # Create provider + async chat manager.
     if evaluation_tracker:
         evaluation_tracker.start_phase('provider_setup')
 
-    provider = ProviderFactory.create_provider(config.provider, config.model_name)
+    provider = ProviderFactory.create_provider(
+        config.provider,
+        config.model_name
+    )
+
     chat_manager = AsyncUnifiedChatManager(
         provider=provider,
         api_key=config.api_key,
-        tree_json=tree_json,
-        diffs_context=diffs_context,
-        readme_content=readme_content,
+        integrated_context=integrated_context,
         max_retries=config.max_retries,
         max_workers=5,
     )
@@ -253,7 +488,9 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
         evaluation_tracker.end_phase('provider_setup')
 
     print("\n=== Initial Analysis ===")
+
     main_chat = chat_manager.get_async_chat("main")
+
     if evaluation_tracker:
         evaluation_tracker.start_phase('initial_analysis')
 
@@ -264,36 +501,72 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
     """
 
     response = await main_chat.send_message_async(prompt)
+
     initial: AnalysisResult = response.parsed
+
     if evaluation_tracker:
         evaluation_tracker.add_tokens('initial', response.usage)
         evaluation_tracker.end_phase('initial_analysis')
-    _accumulate_tokens(response.usage, token_totals)
 
-    print(f"Initial analysis - Sure: {len(initial.sure)}, Unsure: {len(initial.unsure)}")
+    _accumulate_tokens(
+        response.usage,
+        token_totals
+    )
 
-    # Separate initial sure items into files and folders
+    print(
+        f"Initial analysis - Sure: {len(initial.sure)}, "
+        f"Unsure: {len(initial.unsure)}"
+    )
+
+    # Separate initial sure items into files and folders.
     final_sure = []
     remaining_unsure: List[UnsureEntry] = []
     initial_sure_folders: List[str] = []
 
     for item in initial.sure:
-        resolved_item = resolve_repo_path(config.root_path, item)
+        resolved_item = resolve_repo_path(
+            config.root_path,
+            item
+        )
+
         if resolved_item != item:
-            print(f"[PATH] Resolved initial sure {item} -> {resolved_item}")
-        full_path = safe_join_path(config.root_path, resolved_item)
-        if os.path.isdir(full_path) and is_folder_at_max_depth(resolved_item, config.root_path, config.max_depth):
+            print(
+                f"[PATH] Resolved initial sure "
+                f"{item} -> {resolved_item}"
+            )
+
+        full_path = safe_join_path(
+            config.root_path,
+            resolved_item
+        )
+
+        if (
+            os.path.isdir(full_path)
+            and is_folder_at_max_depth(
+                resolved_item,
+                config.root_path,
+                config.max_depth
+            )
+        ):
             initial_sure_folders.append(resolved_item)
-            print(f"[INITIAL] Found sure folder at max depth: {resolved_item}")
+
+            print(
+                f"[INITIAL] Found sure folder at max depth: "
+                f"{resolved_item}"
+            )
         else:
             final_sure.append(resolved_item)
 
     remaining_unsure.extend(initial.unsure)
     refinement_stats: List[Any] = []
 
-    # Process initial sure folders in parallel
+    # Process initial sure folders in parallel.
     if initial_sure_folders:
-        print(f"\n=== Processing {len(initial_sure_folders)} sure folders in parallel ===")
+        print(
+            f"\n=== Processing {len(initial_sure_folders)} "
+            f"sure folders in parallel ==="
+        )
+
         folder_tasks = [
             analyze_subfolder_async(
                 folder_path,
@@ -305,28 +578,50 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
             )
             for folder_path in initial_sure_folders
         ]
-        folder_results = await asyncio.gather(*folder_tasks, return_exceptions=True)
 
-        for folder_path, result in zip(initial_sure_folders, folder_results):
+        folder_results = await asyncio.gather(
+            *folder_tasks,
+            return_exceptions=True
+        )
+
+        for folder_path, result in zip(
+            initial_sure_folders,
+            folder_results
+        ):
             if isinstance(result, Exception):
-                print(f"[ERROR] Failed to analyze folder {folder_path}: {result}")
+                print(
+                    f"[ERROR] Failed to analyze folder "
+                    f"{folder_path}: {result}"
+                )
                 continue
+
             sure_files, unsure_entries = result
+
             final_sure.extend(sure_files)
             remaining_unsure.extend(unsure_entries)
 
-    # Refinement loop
+    # Refinement loop.
     max_iterations = 3
     iteration = 0
 
     while remaining_unsure and iteration < max_iterations:
         iteration += 1
-        print(f"\n=== Parallel Refinement Iteration {iteration} ({len(remaining_unsure)} entries) ===")
+
+        print(
+            f"\n=== Parallel Refinement Iteration {iteration} "
+            f"({len(remaining_unsure)} entries) ==="
+        )
+
         iter_start = time.perf_counter()
         current_batch = remaining_unsure.copy()
         remaining_unsure = []
 
-        batch_sure, batch_unsure, folders_to_analyze, batch_stats = await process_refinement_batch(
+        (
+            batch_sure,
+            batch_unsure,
+            folders_to_analyze,
+            batch_stats
+        ) = await process_refinement_batch(
             current_batch,
             config.root_path,
             chat_manager,
@@ -340,7 +635,11 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
         refinement_stats.extend(batch_stats)
 
         if folders_to_analyze:
-            print(f"[PARALLEL] Analyzing {len(folders_to_analyze)} discovered folders...")
+            print(
+                f"[PARALLEL] Analyzing "
+                f"{len(folders_to_analyze)} discovered folders..."
+            )
+
             folder_tasks = [
                 analyze_subfolder_async(
                     folder_path,
@@ -352,14 +651,25 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
                 )
                 for folder_path in folders_to_analyze
             ]
-            folder_results = await asyncio.gather(*folder_tasks, return_exceptions=True)
 
-            for folder_path, result in zip(folders_to_analyze, folder_results):
+            folder_results = await asyncio.gather(
+                *folder_tasks,
+                return_exceptions=True
+            )
+
+            for folder_path, result in zip(
+                folders_to_analyze,
+                folder_results
+            ):
                 if isinstance(result, Exception):
-                    print(f"[ERROR] Failed to analyze discovered folder {folder_path}: {result}")
+                    print(
+                        f"[ERROR] Failed to analyze discovered folder "
+                        f"{folder_path}: {result}"
+                    )
                     continue
 
                 sure_files, unsure_entries = result
+
                 final_sure.extend(sure_files)
                 remaining_unsure.extend(unsure_entries)
 
@@ -368,80 +678,244 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
 
         for entry in remaining_unsure.copy():
             if iteration < max_iterations:
-                if entry.needed_info in ('file_overview', 'file_metadata'):
+                if entry.needed_info in (
+                    'file_overview',
+                    'file_metadata'
+                ):
                     escalated_entries.append(
                         UnsureEntry(
                             path=entry.path,
-                            reason=f"Escalated from overview: {entry.reason}",
+                            reason=(
+                                f"Escalated from overview: "
+                                f"{entry.reason}"
+                            ),
                             is_dir=entry.is_dir,
                             needed_info='raw_content',
                         )
                     )
-                    print(f"[ESCALATE] {entry.path} -> {entry.needed_info} to raw_content (final chance)")
+
+                    print(
+                        f"[ESCALATE] {entry.path} -> "
+                        f"{entry.needed_info} to raw_content "
+                        f"(final chance)"
+                    )
+
                 elif entry.needed_info == 'raw_content':
-                    print(f"[PRUNE] {entry.path} -> low confidence on raw_content, pruning as not impacted")
+                    print(
+                        f"[PRUNE] {entry.path} -> low confidence on "
+                        f"raw_content, pruning as not impacted"
+                    )
+
                     pruned_count += 1
+
                 elif entry.is_dir:
-                    if not is_folder_at_max_depth(entry.path, config.root_path, config.max_depth):
+                    if not is_folder_at_max_depth(
+                        entry.path,
+                        config.root_path,
+                        config.max_depth
+                    ):
                         escalated_entries.append(entry)
-                        print(f"[FOLDER] {entry.path} -> scheduling for subfolder analysis")
+
+                        print(
+                            f"[FOLDER] {entry.path} -> "
+                            f"scheduling for subfolder analysis"
+                        )
                     else:
-                        print(f"[PRUNE] {entry.path} -> folder at max depth, pruning")
+                        print(
+                            f"[PRUNE] {entry.path} -> "
+                            f"folder at max depth, pruning"
+                        )
+
                         pruned_count += 1
+
                 else:
-                    print(f"[PRUNE] {entry.path} -> unknown needed_info: {entry.needed_info}")
+                    print(
+                        f"[PRUNE] {entry.path} -> "
+                        f"unknown needed_info: {entry.needed_info}"
+                    )
+
                     pruned_count += 1
+
             else:
-                print(f"[PRUNE] {entry.path} -> max iterations reached")
+                print(
+                    f"[PRUNE] {entry.path} -> max iterations reached"
+                )
+
                 pruned_count += 1
 
         if pruned_count > 0:
-            print(f"[PRUNED] {pruned_count} low-confidence entries pruned (assumed not impacted)")
+            print(
+                f"[PRUNED] {pruned_count} low-confidence entries "
+                f"pruned (assumed not impacted)"
+            )
 
         remaining_unsure = escalated_entries
-        if evaluation_tracker:
-            evaluation_tracker.record_iteration_elapsed(iteration, time.perf_counter() - iter_start)
 
-    # Deduplicate / normalize final sure list
+        if evaluation_tracker:
+            evaluation_tracker.record_iteration_elapsed(
+                iteration,
+                time.perf_counter() - iter_start
+            )
+
+    # Deduplicate / normalize final sure list.
     normalized_final: List[str] = []
     seen_paths = set()
 
     for path in final_sure:
-        resolved = resolve_repo_path(config.root_path, path)
+        resolved = resolve_repo_path(
+            config.root_path,
+            path
+        )
+
         normalized = normalize_path(resolved)
+
         if normalized not in seen_paths:
             seen_paths.add(normalized)
             normalized_final.append(normalized)
         else:
-            print(f"[DEDUP] Removed duplicate: {path} (already have {normalized})")
+            print(
+                f"[DEDUP] Removed duplicate: {path} "
+                f"(already have {normalized})"
+            )
 
     final_sure = normalized_final
 
-    # Detailed reporting
-    report_entries = await report_detailed_async(final_sure, chat_manager, config.root_path, evaluation_tracker)
+    # Detailed reporting.
+    report_entries = await report_detailed_async(
+        final_sure,
+        chat_manager,
+        config.root_path,
+        evaluation_tracker
+    )
+
+    # Extract cross-commit relationships after impact analysis.
+    if active_sources:
+        print("\n=== Relationship Extraction ===")
+
+        if evaluation_tracker:
+            evaluation_tracker.start_phase(
+                'relationship_extraction'
+            )
+
+        relationship_chat = chat_manager.get_async_chat(
+            "relationship_extraction"
+        )
+
+        extraction_context = {
+            "active_source_files": active_sources,
+            "final_impacted_files": final_sure,
+            "detailed_impact_reports": report_entries
+        }
+
+        relationship_prompt = f"""
+        Extract file relationships from the completed ArtifactSync
+        impact analysis provided below.
+
+        Only extract relationships whose source_file is one of the
+        following changed source files:
+
+        {json.dumps(active_sources, indent=2)}
+
+        Do not perform impact analysis again.
+        Extract only relationships supported by the provided analysis.
+        Do not invent relationships or evidence.
+        Preserve the direction of each relationship.
+
+        Completed impact analysis:
+
+        {json.dumps(extraction_context, indent=2, default=str)}
+        """
+
+        extraction_response = (
+            await relationship_chat.send_message_async(
+                relationship_prompt
+            )
+        )
+
+        extraction_result = extraction_response.parsed
+
+        if evaluation_tracker:
+            evaluation_tracker.add_tokens(
+                'relationship_extraction',
+                extraction_response.usage
+            )
+
+            evaluation_tracker.end_phase(
+                'relationship_extraction'
+            )
+
+        _accumulate_tokens(
+            extraction_response.usage,
+            token_totals
+        )
+
+        new_relationships: List[FileRelationship] = []
+
+        if extraction_result and extraction_result.relationships:
+            for relationship in extraction_result.relationships:
+                # Keep only relationships belonging to active sources.
+                if relationship.source_file not in active_sources:
+                    continue
+
+                new_relationships.append(
+                    FileRelationship(
+                        source_file=relationship.source_file,
+                        impacted_file=relationship.impacted_file,
+                        evidence_type=relationship.evidence_type,
+                        evidence=relationship.evidence
+                    )
+                )
+
+        # Store extracted relationships through AnalysisMemory.
+        if new_relationships:
+            analysis_memory.store(
+                new_relationships,
+                active_sources
+            )
+
+        print(
+            f"[MEMORY] Extracted and stored "
+            f"{len(new_relationships)} relationships."
+        )
 
     if evaluation_tracker and report_entries:
         needs_update_entries = []
+
         for entry in report_entries:
             parsed = entry.get('parsed')
-            diagnosis = parsed.get('diagnosis') if isinstance(parsed, dict) else None
-            if isinstance(diagnosis, dict) and diagnosis.get('needs_update'):
+
+            diagnosis = (
+                parsed.get('diagnosis')
+                if isinstance(parsed, dict)
+                else None
+            )
+
+            if (
+                isinstance(diagnosis, dict)
+                and diagnosis.get('needs_update')
+            ):
                 needs_update_entries.append(entry)
 
         if needs_update_entries:
             sync_chat_manager = UnifiedChatManager(
                 provider=provider,
                 api_key=config.api_key,
-                tree_json=tree_json,
-                diffs_context=diffs_context,
-                readme_content=readme_content,
+                integrated_context=integrated_context,
                 max_retries=config.max_retries,
             )
-            fix_generator = CodeFixGenerator(sync_chat_manager, config.root_path, output_style="diff")
+
+            fix_generator = CodeFixGenerator(
+                sync_chat_manager,
+                config.root_path,
+                output_style="diff"
+            )
 
             for entry in needs_update_entries:
                 try:
-                    impact_report = DetailedImpactReport(**entry['parsed'])
+                    impact_report = DetailedImpactReport(
+                        **entry['parsed']
+                    )
+
                     result = fix_generator.generate_fix(
                         entry['path'],
                         impact_report,
@@ -462,9 +936,26 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
                     else:
                         fix_content = result
 
-                    tracker_mode = getattr(fix_generator, 'output_style', 'full_file')
-                    stored_content = diff_output if tracker_mode == "diff" and diff_output is not None else fix_content
-                    applied_payload = fix_content if tracker_mode == "diff" else None
+                    tracker_mode = getattr(
+                        fix_generator,
+                        'output_style',
+                        'full_file'
+                    )
+
+                    stored_content = (
+                        diff_output
+                        if (
+                            tracker_mode == "diff"
+                            and diff_output is not None
+                        )
+                        else fix_content
+                    )
+
+                    applied_payload = (
+                        fix_content
+                        if tracker_mode == "diff"
+                        else None
+                    )
 
                     evaluation_tracker.add_fix(
                         entry['path'],
@@ -472,15 +963,28 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
                         mode=tracker_mode,
                         applied_content=applied_payload,
                     )
+
                     if usage:
-                        evaluation_tracker.add_tokens('fix_generation', usage)
+                        evaluation_tracker.add_tokens(
+                            'fix_generation',
+                            usage
+                        )
+
                 except Exception as gen_err:
-                    print(f"[EVAL] Failed to generate fix for {entry['path']}: {gen_err}")
+                    print(
+                        f"[EVAL] Failed to generate fix "
+                        f"for {entry['path']}: {gen_err}"
+                    )
 
     if remaining_unsure:
-        print(f"\nStill uncertain ({len(remaining_unsure)}):")
+        print(
+            f"\nStill uncertain ({len(remaining_unsure)}):"
+        )
+
         for entry in remaining_unsure:
-            print(f"  - {entry.path} ({entry.reason})")
+            print(
+                f"  - {entry.path} ({entry.reason})"
+            )
 
     elapsed = time.perf_counter() - analysis_timer_start
 
@@ -493,17 +997,27 @@ async def run_analysis(args, evaluation_tracker: Optional[EvaluationTracker] = N
     }
 
     if token_totals['total'] == 0:
-        derived_total = token_totals['prompt'] + token_totals['completion']
+        derived_total = (
+            token_totals['prompt'] + token_totals['completion']
+        )
+
         if derived_total == 0:
-            derived_total = token_totals['input'] + token_totals['output']
+            derived_total = (
+                token_totals['input'] + token_totals['output']
+            )
+
         token_totals['total'] = derived_total
 
     result_payload = {
         'metadata': metadata,
         'sure': final_sure,
         'report_entries': report_entries,
-        'still_unsure': [u.model_dump() for u in remaining_unsure],
-        'refinement_stats': [s.model_dump() for s in refinement_stats],
+        'still_unsure': [
+            u.model_dump() for u in remaining_unsure
+        ],
+        'refinement_stats': [
+            s.model_dump() for s in refinement_stats
+        ],
         'token_usage': token_totals,
     }
 
@@ -521,24 +1035,38 @@ async def run_fix(args) -> Dict[str, Any]:
     """Generate a fix for a single file based on a fresh impact report."""
 
     if not getattr(args, 'target_path', None):
-        raise ValueError("--target-path is required when action is 'fix'")
+        raise ValueError(
+            "--target-path is required when action is 'fix'"
+        )
 
     load_dotenv()
     config = AgentConfig.from_env(args)
 
-    target_path = resolve_repo_path(config.root_path, args.target_path)
+    target_path = resolve_repo_path(
+        config.root_path,
+        args.target_path
+    )
+
     target_path = normalize_path(target_path)
 
     context_bundle = _prepare_context(config)
 
-    provider = ProviderFactory.create_provider(config.provider, config.model_name)
+    provider = ProviderFactory.create_provider(
+        config.provider,
+        config.model_name
+    )
+
+    # Keep the existing standalone fix workflow.
+    # No historical memory retrieval is added to run_fix.
+    integrated_context = ContextIntegration(
+        prepared_context=context_bundle,
+        memory_relationships=[]
+    ).integrate()
 
     async_manager = AsyncUnifiedChatManager(
         provider=provider,
         api_key=config.api_key,
-        tree_json=context_bundle['tree_json'],
-        diffs_context=context_bundle['diffs_context'],
-        readme_content=context_bundle['readme_content'],
+        integrated_context=integrated_context,
         max_retries=config.max_retries,
         max_workers=4,
     )
@@ -551,25 +1079,32 @@ async def run_fix(args) -> Dict[str, Any]:
     )
 
     if not report_entries:
-        raise ValueError(f"No impact report produced for {target_path}")
+        raise ValueError(
+            f"No impact report produced for {target_path}"
+        )
 
     entry = report_entries[0]
     parsed = entry.get('parsed')
+
     if not parsed:
-        raise ValueError("Detailed impact report missing parsed payload; cannot generate fix")
+        raise ValueError(
+            "Detailed impact report missing parsed payload; "
+            "cannot generate fix"
+        )
 
     impact_report = DetailedImpactReport(**parsed)
 
     sync_manager = UnifiedChatManager(
         provider=provider,
         api_key=config.api_key,
-        tree_json=context_bundle['tree_json'],
-        diffs_context=context_bundle['diffs_context'],
-        readme_content=context_bundle['readme_content'],
+        integrated_context=integrated_context,
         max_retries=config.max_retries,
     )
 
-    fix_generator = CodeFixGenerator(sync_manager, config.root_path)
+    fix_generator = CodeFixGenerator(
+        sync_manager,
+        config.root_path
+    )
 
     result = fix_generator.generate_fix(
         target_path,
@@ -580,6 +1115,7 @@ async def run_fix(args) -> Dict[str, Any]:
 
     fixed_content: str
     usage: Optional[Dict[str, Any]]
+
     if isinstance(result, tuple):
         fixed_content, usage = result
     else:
@@ -609,7 +1145,10 @@ def _make_summary(runs: List[Dict]) -> Dict[str, Any]:
     }
 
     if not runs:
-        return {'runs': runs, 'aggregate': aggregate}
+        return {
+            'runs': runs,
+            'aggregate': aggregate
+        }
 
     total_input = 0
     total_tokens = 0
@@ -617,67 +1156,165 @@ def _make_summary(runs: List[Dict]) -> Dict[str, Any]:
 
     for metrics in runs:
         run_label = f"run_{metrics['run_index']}"
-        aggregate['files_by_run'][run_label] = metrics.get('final_sure', [])
 
-        total_input += metrics.get('tokens_input_total', 0)
-        aggregate_tokens = metrics.get('tokens_aggregate', {})
-        total_tokens += aggregate_tokens.get('total', 0)
-        total_elapsed += metrics.get('timing', {}).get('total_elapsed_s', 0.0)
+        aggregate['files_by_run'][run_label] = (
+            metrics.get('final_sure', [])
+        )
+
+        total_input += metrics.get(
+            'tokens_input_total',
+            0
+        )
+
+        aggregate_tokens = metrics.get(
+            'tokens_aggregate',
+            {}
+        )
+
+        total_tokens += aggregate_tokens.get(
+            'total',
+            0
+        )
+
+        total_elapsed += metrics.get(
+            'timing',
+            {}
+        ).get('total_elapsed_s', 0.0)
 
     run_count = len(runs)
+
     aggregate['total_input_tokens'] = total_input
     aggregate['total_elapsed_s'] = total_elapsed
-    aggregate['average_input_tokens'] = round(total_input / run_count, 2)
-    aggregate['average_total_tokens'] = round(total_tokens / run_count, 2)
-    aggregate['average_total_elapsed_s'] = round(total_elapsed / run_count, 3)
 
-    return {'runs': runs, 'aggregate': aggregate}
+    aggregate['average_input_tokens'] = round(
+        total_input / run_count,
+        2
+    )
+
+    aggregate['average_total_tokens'] = round(
+        total_tokens / run_count,
+        2
+    )
+
+    aggregate['average_total_elapsed_s'] = round(
+        total_elapsed / run_count,
+        3
+    )
+
+    return {
+        'runs': runs,
+        'aggregate': aggregate
+    }
 
 
 async def run_evaluations(args):
-    runs = max(1, getattr(args, 'evaluation_runs', 5) or 5)
-    output_dir = Path(getattr(args, 'evaluation_output', 'evaluation_runs') or 'evaluation_runs')
+    runs = max(
+        1,
+        getattr(args, 'evaluation_runs', 5) or 5
+    )
+
+    output_dir = Path(
+        getattr(
+            args,
+            'evaluation_output',
+            'evaluation_runs'
+        ) or 'evaluation_runs'
+    )
+
     summaries = []
 
     for index in range(runs):
-        print(f"\n=== Evaluation Run {index + 1} of {runs} ===")
-        tracker = EvaluationTracker(index, output_dir)
-        await run_analysis(args, evaluation_tracker=tracker)
+        print(
+            f"\n=== Evaluation Run {index + 1} of {runs} ==="
+        )
+
+        tracker = EvaluationTracker(
+            index,
+            output_dir
+        )
+
+        await run_analysis(
+            args,
+            evaluation_tracker=tracker
+        )
+
         tracker.finalize()
         tracker.write_output()
+
         summaries.append(tracker.metrics)
 
     summary_payload = _make_summary(summaries)
 
     if summaries:
-        repo_tokens = await _calculate_repository_tokens(args.root_path)
-        summary_payload['aggregate']['repository_token_count'] = repo_tokens
+        repo_tokens = await _calculate_repository_tokens(
+            args.root_path
+        )
+
+        summary_payload['aggregate'][
+            'repository_token_count'
+        ] = repo_tokens
 
     summary_path = output_dir / "evaluation_summary.json"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with open(summary_path, 'w', encoding='utf-8') as handle:
-        json.dump(summary_payload, handle, indent=2)
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    with open(
+        summary_path,
+        'w',
+        encoding='utf-8'
+    ) as handle:
+        json.dump(
+            summary_payload,
+            handle,
+            indent=2
+        )
 
     aggregate = summary_payload['aggregate']
+
     print("\nEvaluation summary:")
     print(f"  Runs: {aggregate['total_runs']}")
-    print(f"  Average input tokens: {aggregate['average_input_tokens']}")
-    print(f"  Average total tokens: {aggregate['average_total_tokens']}")
-    print(f"  Average elapsed (s): {aggregate['average_total_elapsed_s']}")
-    if aggregate['repository_token_count'] is not None:
-        print(f"  Repository token count: {aggregate['repository_token_count']}")
 
-    print(f"\nEvaluation artefacts written to {output_dir}")
+    print(
+        f"  Average input tokens: "
+        f"{aggregate['average_input_tokens']}"
+    )
+
+    print(
+        f"  Average total tokens: "
+        f"{aggregate['average_total_tokens']}"
+    )
+
+    print(
+        f"  Average elapsed (s): "
+        f"{aggregate['average_total_elapsed_s']}"
+    )
+
+    if aggregate['repository_token_count'] is not None:
+        print(
+            f"  Repository token count: "
+            f"{aggregate['repository_token_count']}"
+        )
+
+    print(
+        f"\nEvaluation artefacts written to {output_dir}"
+    )
+
     return summary_payload
 
 
 async def _calculate_repository_tokens(root_path: str) -> int:
     """Compute approximate token count for the repository using tiktoken."""
+
     if not root_path:
         return 0
+
     encoding = tiktoken.get_encoding("cl100k_base")
     token_count = 0
     root = Path(root_path)
+
     if not root.exists():
         return 0
 
@@ -687,50 +1324,151 @@ async def _calculate_repository_tokens(root_path: str) -> int:
                 text = path.read_text(encoding='utf-8')
             except Exception:
                 continue
-            token_count += len(encoding.encode(text))
+
+            token_count += len(
+                encoding.encode(text)
+            )
+
     return token_count
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Artifact Sync Agent")
+    parser = argparse.ArgumentParser(
+        description="Artifact Sync Agent"
+    )
 
-    parser.add_argument('--provider', type=str, help="Model provider (e.g., 'GEMINI', 'OPENAI', 'ANTHROPIC')")
-    parser.add_argument('--model_name', type=str, help="The specific model name to use")
-    parser.add_argument('--api_key', type=str, help="API key for the selected provider")
-    parser.add_argument('--root_path', type=str, help="The root path of the repository to analyze")
-    parser.add_argument('--max_depth', type=int, help="Maximum depth for directory traversal")
-    parser.add_argument('--max_retries', type=int, help="Maximum retries for API calls")
-    parser.add_argument('--action', choices=['analyze', 'fix'], default='analyze', help="Operation to perform (default: analyze)")
-    parser.add_argument('--target-path', type=str, help="Target file (relative to root_path) when generating a fix")
-    parser.add_argument('--evaluation', action='store_true', help="Enable evaluation mode with multi-run instrumentation")
-    parser.add_argument('--evaluation-runs', type=int, default=5, help="Number of runs to execute in evaluation mode (default: 5)")
-    parser.add_argument('--evaluation-output', type=str, default='evaluation_runs', help="Directory to store evaluation artefacts")
-    parser.add_argument('--output-format', choices=['human', 'json'], default='human', help="Format for stdout output (default: human)")
+    parser.add_argument(
+        '--provider',
+        type=str,
+        help="Model provider (e.g., 'GEMINI', 'OPENAI', 'ANTHROPIC')"
+    )
+
+    parser.add_argument(
+        '--model_name',
+        type=str,
+        help="The specific model name to use"
+    )
+
+    parser.add_argument(
+        '--api_key',
+        type=str,
+        help="API key for the selected provider"
+    )
+
+    parser.add_argument(
+        '--root_path',
+        type=str,
+        help="The root path of the repository to analyze"
+    )
+
+    parser.add_argument(
+        '--max_depth',
+        type=int,
+        help="Maximum depth for directory traversal"
+    )
+
+    parser.add_argument(
+        '--max_retries',
+        type=int,
+        help="Maximum retries for API calls"
+    )
+
+    parser.add_argument(
+        '--action',
+        choices=['analyze', 'fix'],
+        default='analyze',
+        help="Operation to perform (default: analyze)"
+    )
+
+    parser.add_argument(
+        '--target-path',
+        type=str,
+        help="Target file (relative to root_path) when generating a fix"
+    )
+
+    parser.add_argument(
+        '--evaluation',
+        action='store_true',
+        help="Enable evaluation mode with multi-run instrumentation"
+    )
+
+    parser.add_argument(
+        '--evaluation-runs',
+        type=int,
+        default=5,
+        help="Number of runs to execute in evaluation mode (default: 5)"
+    )
+
+    parser.add_argument(
+        '--evaluation-output',
+        type=str,
+        default='evaluation_runs',
+        help="Directory to store evaluation artefacts"
+    )
+
+    parser.add_argument(
+        '--output-format',
+        choices=['human', 'json'],
+        default='human',
+        help="Format for stdout output (default: human)"
+    )
 
     args = parser.parse_args()
 
     def _execute(parsed_args):
         if getattr(parsed_args, 'evaluation', False):
-            return asyncio.run(run_evaluations(parsed_args))
+            return asyncio.run(
+                run_evaluations(parsed_args)
+            )
 
-        action = getattr(parsed_args, 'action', 'analyze')
+        action = getattr(
+            parsed_args,
+            'action',
+            'analyze'
+        )
+
         if action == 'fix':
-            return asyncio.run(run_fix(parsed_args))
-        return asyncio.run(run_analysis(parsed_args))
+            return asyncio.run(
+                run_fix(parsed_args)
+            )
+
+        return asyncio.run(
+            run_analysis(parsed_args)
+        )
 
     if args.output_format == 'json':
         with _PrintRedirector(sys.stderr):
             try:
                 result = _execute(args)
-                payload = {'status': 'success', 'data': result}
-                json.dump(payload, sys.stdout)
+
+                payload = {
+                    'status': 'success',
+                    'data': result
+                }
+
+                json.dump(
+                    payload,
+                    sys.stdout
+                )
+
                 sys.stdout.write('\n')
                 sys.stdout.flush()
+
             except Exception as exc:
                 traceback.print_exc()
-                error_payload = {'status': 'error', 'message': str(exc)}
-                json.dump(error_payload, sys.stdout)
+
+                error_payload = {
+                    'status': 'error',
+                    'message': str(exc)
+                }
+
+                json.dump(
+                    error_payload,
+                    sys.stdout
+                )
+
                 sys.stdout.write('\n')
                 sys.stdout.flush()
+
     else:
         _execute(args)

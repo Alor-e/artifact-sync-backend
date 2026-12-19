@@ -1,0 +1,174 @@
+@startuml
+title Cross-Commit Analysis Memory - Sequence Diagram
+
+autonumber
+hide footbox
+
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+
+skinparam sequence {
+    ArrowColor #52677D
+    LifeLineBorderColor #8293A3
+    LifeLineBackgroundColor #F4F7FA
+    ParticipantBorderColor #52677D
+    ParticipantFontColor #172B3A
+    ActorBorderColor #34495E
+    ActorBackgroundColor #DCEAF7
+    ActorFontColor #172B3A
+}
+
+<style>
+participant {
+    Padding 18
+}
+</style>
+
+actor Developer
+
+participant "Main Orchestrator" as Main #DCEAF7
+participant "Context Preparation" as Context #DCEAF7
+database "Repository Files" as Repo #EAF2F8
+
+participant "Cross-Commit Analysis Memory\n(Proposed)" as Memory #C8E6C9
+database "memory.json\n(Proposed)" as Storage #C8E6C9
+
+participant "AsyncUnifiedChatManager" as LLM #DCEAF7
+participant "Analysis Components" as Analysis #DCEAF7
+participant "Detailed Reporting" as Reporting #DCEAF7
+
+
+== 1. Context Preparation ==
+
+Developer -> Main : Start analysis
+activate Main
+
+Main -> Context : Prepare current commit context
+activate Context
+
+Context -> Repo : Read repository structure,\nGit changes and README
+Repo --> Context : Return repository context\nand modified files
+
+Context --> Main : Return prepared context
+deactivate Context
+
+
+== 2. Memory Retrieval ==
+
+group #E8F5E9 Proposed Memory Retrieval
+
+    Main -[#218838]> Memory : Retrieve relationships for\nmodified source files
+    activate Memory
+
+    Memory -[#218838]> Storage : Read stored relationships
+    activate Storage
+    Storage -[#218838]--> Memory : Return stored relationships
+    deactivate Storage
+
+    Memory -> Memory : Select matching relationships;\npreserve relationships of unchanged sources
+
+end
+
+
+== 3. Relationship Validation ==
+
+group #E8F5E9 Proposed Hybrid Validation
+
+    loop For each selected relationship
+
+        alt Structural evidence\n(Import / Symbol / Schema Reference)
+
+            Memory -[#218838]> Repo : Check whether the reference still exists
+            Repo -[#218838]--> Memory : Return current repository evidence
+            Memory -> Memory : Perform deterministic validation
+
+        else Semantic evidence
+
+            Memory -[#218838]> LLM : Validate using current changes\nand evidence_details
+            activate LLM
+            LLM -[#218838]--> Memory : Return validation result
+            deactivate LLM
+
+        end
+
+    end
+
+    Memory -[#218838]--> Main : Return valid historical relationships
+    deactivate Memory
+
+end
+
+
+== 4. Impact Analysis ==
+
+Main -> LLM : Run initial impact analysis\n(context + valid historical relationships)
+activate LLM
+
+LLM --> Main : Return initial impact candidates
+deactivate LLM
+
+opt Further analysis required
+
+    Main -> Analysis : Refine uncertain candidates\nand analyze relevant subfolders
+    activate Analysis
+
+    Analysis -> LLM : Submit refinement requests
+    activate LLM
+    LLM --> Analysis : Return refinement results
+    deactivate LLM
+
+    Analysis --> Main : Return refined impact results
+    deactivate Analysis
+
+end
+
+
+== 5. Memory Update ==
+
+group #E8F5E9 Proposed Memory Update
+
+    Main -[#218838]> Memory : Send newly identified relationships\n(proposed integration)
+    activate Memory
+
+    Memory -> Memory : Add relationships with\nevidence_type and evidence_details
+
+    opt Explicit evidence confirms a relationship is invalid
+        Memory -> Memory : Remove that relationship only
+    end
+
+    Memory -> Memory : Preserve all other historical relationships
+
+    Memory -[#218838]> Storage : Save updated relationships
+    activate Storage
+    Storage -[#218838]--> Memory : Confirm save
+    deactivate Storage
+
+    Memory -[#218838]--> Main : Confirm memory update
+    deactivate Memory
+
+end
+
+
+== 6. Reporting ==
+
+Main -> Reporting : Generate detailed impact report
+activate Reporting
+
+Reporting -> Repo : Read impacted file content
+Repo --> Reporting : Return file content
+
+Reporting -> LLM : Request detailed reporting
+activate LLM
+LLM --> Reporting : Return report content
+deactivate LLM
+
+Reporting --> Main : Return report entries
+deactivate Reporting
+
+Main --> Developer : Display analysis results
+
+deactivate Main
+
+@enduml
